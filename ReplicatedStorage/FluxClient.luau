@@ -5,45 +5,45 @@ type className = "NumberValue" | "StringValue" | "BoolValue" | "CFrameValue" | "
 | "Color3Value" | "Folder" | "ObjectValue" | "ValueBase" | "Player"
 
 export type Changed = {
-	Connect: (self: Changed, func: (NewValue: any) -> ()) -> Connection, --besides :Disconnect it also has .Connected  boolean
+	Connect: (self: Changed, func: (NewValue: any) -> ()) -> Connection,
 }
 
 export type ChildAdded = { --
-	Connect: (self: ChildAdded, func: (Child: ReadOnlyEntry) -> ()) -> Connection, --besides :Disconnect it also has .Connected  boolean
+	Connect: (self: ChildAdded, func: (Child: ReadOnlyEntry) -> ()) -> Connection,
 }
 
 export type ChildRemoved = { --
-	Connect: (self: ChildRemoved, func: (Child: ReadOnlyEntry) -> ()) -> Connection, --besides :Disconnect it also has .Connected  boolean
+	Connect: (self: ChildRemoved, func: (Child: ReadOnlyEntry) -> ()) -> Connection,
 }
 
 export type DescendantAdded = {
-	Connect: (self: DescendantAdded, func: (Descendant: ReadOnlyEntry) -> ()) -> Connection, --besides :Disconnect it also has .Connected  boolean
+	Connect: (self: DescendantAdded, func: (Descendant: ReadOnlyEntry) -> ()) -> Connection,
 }
 
 export type DescendantRemoved = {
-	Connect: (self: DescendantRemoved, func: (Descendant: ReadOnlyEntry) -> ()) -> Connection, --besides :Disconnect it also has .Connected  boolean
+	Connect: (self: DescendantRemoved, func: (Descendant: ReadOnlyEntry) -> ()) -> Connection,
 }
 
 export type Destroying = { --
-	Connect: (self: Destroying, func: (Destroyed: ReadOnlyEntry) -> ()) -> Connection, --besides :Disconnect it also has .Connected  boolean
+	Connect: (self: Destroying, func: () -> ()) -> Connection,
 }
 
 export type BaseEntry = { --For easier identification on client sided script, these are the expected properties of a 'DataEntry' class in the client side
 	Name: string, -- name of the data
 	Value: any, -- the value it contains (This does not actually exist inside the proxy)
-	AbsoluteValue: any, -- this is the property that actually holds the value, setting value to nil allows us to mimic a "changed" signal via a metamethod "newindex" and then setting changed values to this key instead
+	AbsoluteValue: any, -- this is the property that actually holds the value, the proxy reads Value from it through __index and Changed events from the server update it
 	ClassName: string, -- 'ClassName' of the data, e.g NumberValue, Folder, etc.
 	UID: string, -- each entry has it's own unique id
 	AssignedStore: string, --
-	Parent: ReadOnlyEntry, -- some entries are nested or belong to other entries, this allows for quick lookup on whereever this entry is nested into                  
+	Parent: ReadOnlyEntry, -- some entries are nested or belong to other entries, this allows for quick lookup on whereever this entry is nested into
 	InstanceConnection: Instance?, -- if the data is not abstracted, it will be linked to an actual instance inside the player
-	childrenData: {ReadOnlyEntry}, --
+	childrenData: {[string]: string}, -- {uid = name} of the direct children
 	attributes: {[string]: any}, -- attributes, just like how normal instances have attributes
 }
 
-export type ReadOnlyEntry = BaseEntry & {
-	GetChildren: (self: ReadOnlyEntry) -> {ReadOnlyEntry}, --
-	GetDescendants: (self: ReadOnlyEntry) -> {ReadOnlyEntry}, --
+export type ReadOnlyEntry = BaseEntry & { --these are all your rudimentary methods and signals that any normal instance has, the goal is to mimick them
+	GetChildren: (self: ReadOnlyEntry) -> {[string]: string}, --
+	GetDescendants: (self: ReadOnlyEntry) -> {[string]: ReadOnlyEntry}, --
 	FindFirstChild: (self: ReadOnlyEntry, ChildName: string, Recursive: boolean?) -> ReadOnlyEntry?, --
 	FindFirstChildOfClass: (self: ReadOnlyEntry, ClassName: className, Recursive: boolean?) -> ReadOnlyEntry?, --
 	FindFirstChildWhichIsA: (self: ReadOnlyEntry, ClassName: className, Recursive: boolean?) -> ReadOnlyEntry?, --
@@ -55,7 +55,7 @@ export type ReadOnlyEntry = BaseEntry & {
 	GetAttribute: (self: ReadOnlyEntry, AttributeName: string) -> any, --
 	GetAttributes: (self: ReadOnlyEntry) -> {[string]: any}, --
 	GetAttributeChangedSignal: (self: ReadOnlyEntry, AttributeName: string) -> {
-		Connect: (self: Changed, func: (NewValue: any) -> ()) -> Connection, --besides :Disconnect it also has .Connected  boolean
+		Connect: (self: Changed, func: (NewValue: any) -> ()) -> Connection,
 	},
 	IsA: (self: ReadOnlyEntry, ClassName: className) -> boolean, --
 	IsDescendantOf: (self: ReadOnlyEntry, Ancestor: ReadOnlyEntry) -> boolean,
@@ -97,6 +97,7 @@ type StoreQuery = {
 }
 
 local players = game:GetService("Players")
+local runService = game:GetService("RunService")
 local client = players.LocalPlayer
 
 -- raw replicated data stays separate from the proxies so the server's copy is the only source of truth and proxies stay tiny
@@ -125,7 +126,7 @@ local FluxClient = {
 
 local states = FluxClient.connectionStates
 
--- these events have no live entry to wrap (a value change, or an entry that is already gone) so listeners get the raw args
+-- these events have no live entry to wrap (a value change, or an entry that is already gone) so listeners get the raw arguments
 local rawArgEvents = {
 	[states.changed] = true,
 	[states.destroying] = true,
@@ -143,7 +144,7 @@ local translationTable = {
 	["AttributeChanged"] = states.attributeChanged,
 }
 
--- only these keys are read straight from the replicated entry, anything else is treated as a child name
+-- only these keys are read straight from the replicated entry, anything else is treated as a child name (similar to instances)
 local entryLookup = {
 	Name = true,
 	Value = true,
@@ -157,7 +158,7 @@ local entryLookup = {
 	attributes = true,
 }
 
-function FluxClient:GetDataKeyFromUID(uid: string): string?
+function FluxClient:GetDataKeyFromUID(uid: string): string? -- get the data store name just by a UID of an entry
 	-- Pattern: "UID_<userId>_<dataKey>_<timestamp>_<counter>"
 	local dataKey = uid:match("^UID_%d+_([%w]+)_%d+_%d") -- For player UIDs
 		or uid:match("^UID_SERVERID_([%w]+)_%d+_%d") -- For server UIDs
@@ -165,14 +166,14 @@ function FluxClient:GetDataKeyFromUID(uid: string): string?
 	return dataKey -- Returns nil if no dataKey exists
 end
 
-function FluxClient:GetPlayerFromUID(uid: string): Player?
+function FluxClient:GetPlayerFromUID(uid: string): Player? -- get the player just by a UID of an entry
 	-- Extract userId from UID (format: "UID_<userId>_<timestamp>_<counter>")
 	local userId = self:GetUserIdFromUID(uid)
 
 	return userId and players:GetPlayerByUserId(userId)
 end
 
-function FluxClient:GetUserIdFromUID(uid: string?): number?
+function FluxClient:GetUserIdFromUID(uid: string?): number? --cheaper than GetPlayerFromUID since it only parses the uid, and it still works after the player has left
 	if not uid then return nil end
 
 	local userIdStr = uid:match("^UID_(%d+)_") -- Matches "UID_123456_..."
@@ -266,11 +267,12 @@ end
 -- top level entries (level 1) are the ones the store is organised around, so they are looked up by name
 local function FindTopLevelEntry(userId: number, storeName: string, entryName: string): ReadOnlyEntry?
 	local storeData = loadedStores[userId] and loadedStores[userId][storeName]
-	local topLevel = storeData and storeData[1]
+	local topLevel = storeData and storeData[1] -- level 1 can be missing while the store is still arriving, so it is checked before looping
 
 	if topLevel then
 		for uid, entry in pairs(topLevel) do
 			if entry.Name == entryName then
+				-- the cached proxy is preferred so repeated lookups return the same table instead of making a new one every call
 				return GetProxy(userId, uid) or CreateProxy(uid, 1, nil, entry.childrenData)
 			end
 		end
@@ -283,6 +285,7 @@ local function FireClientEvent(uid: string, eventName: string, ...: any)
 	local userId = FluxClient:GetUserIdFromUID(uid)
 	local connections = storeFunctions[userId] and storeFunctions[userId][uid] and storeFunctions[userId][uid][eventName]
 
+	-- most events fire with nothing connected to them, so the missing table is the normal case and not an error
 	if connections then
 		for _, callback in pairs(connections) do
 			callback(...)
@@ -457,6 +460,7 @@ local DataEntryReadFunctions = {
 				return nil
 			end
 
+			-- mirrors Roblox's own infinite yield warning so a misspelled child name is easy to notice
 			if isInfiniteWait and (os.clock() - lastWarningTime >= 5) then
 				warn(string.format(
 					"Infinite yield possible on DataEntry:WaitForChild('%s')\n%s",
@@ -467,7 +471,7 @@ local DataEntryReadFunctions = {
 				lastWarningTime = os.clock()
 			end
 
-			task.wait(0.1)
+			task.wait(0.1) -- children arrive over the network, so polling faster than this would only burn frames
 		end
 	end,
 
@@ -485,7 +489,7 @@ local DataEntryReadFunctions = {
 	end,
 }
 
-local metaProxy = {
+local metaProxy = { --the proxy serves as the array that mimicks instance behavior but does not contain the actual data
 	__index = function(dataEntry: ReadOnlyEntry, index: string): any
 		-- parentId is nil on top level entries so the lookup lands here, returning nil stops it searching the replicated data
 		if index == "UID" or index == "parentId" or index == "level" then
@@ -524,7 +528,7 @@ local metaProxy = {
 	end,
 }
 
-function CreateProxy(uid: string, level: number, parentId: string?, childrenData: {[string]: string}?): ReadOnlyEntry?
+function CreateProxy(uid: string, level: number, parentId: string?, childrenData: {[string]: string}?): ReadOnlyEntry? -- this is where we create new proxies for any given entry that does not already have their own
 	if not uid then warn("Invalid Proxy Creation! No UID!") return end
 
 	local proxy = {
@@ -542,13 +546,13 @@ function CreateProxy(uid: string, level: number, parentId: string?, childrenData
 	return setmetatable(proxy, metaProxy)
 end
 
-function FluxClient:LoadStore(targetPlayer: number, targetStore: string?, retrievalType: RetrievalType, eventRetrieval: {BaseEvents}, attributes: {string}?)
+function FluxClient:LoadStore(targetPlayer: number, targetStore: string?, retrievalType: RetrievalType, eventRetrieval: {BaseEvents}, attributes: {string}?) -- this is how you tell the server that you want to request a certain player's data
 	-- Base properties
 
-	FluxClient.RemoteLoad:FireServer(targetPlayer, targetStore, retrievalType, eventRetrieval, attributes)
+	FluxClient.RemoteLoad:FireServer(targetPlayer, targetStore, retrievalType, eventRetrieval, attributes) --The DataFlux module handles the following logic by this point
 end
 
-function FluxClient:FindAncestorDataOnStore(playerUserId: number?, storeName: string, ancestorName: string): ReadOnlyEntry?
+function FluxClient:FindAncestorDataOnStore(playerUserId: number?, storeName: string, ancestorName: string): ReadOnlyEntry? --Directly searches ancestry-level entries (aka. those entries that are located directly below the player instance)
 	playerUserId = playerUserId or client.UserId
 
 	if not (loadedStores[playerUserId] and loadedStores[playerUserId][storeName]) then
@@ -558,7 +562,7 @@ function FluxClient:FindAncestorDataOnStore(playerUserId: number?, storeName: st
 	return FindTopLevelEntry(playerUserId, storeName, ancestorName) or warn("Ancestor not found!")
 end
 
-function FluxClient:WaitAncestorDataOnStore(playerUserId: number?, storeName: string, ancestorName: string): ReadOnlyEntry?
+function FluxClient:WaitAncestorDataOnStore(playerUserId: number?, storeName: string, ancestorName: string): ReadOnlyEntry? --same case but yields to guarantee existence
 	playerUserId = playerUserId or client.UserId
 
 	if not (loadedStores[playerUserId] and loadedStores[playerUserId][storeName]) then
@@ -570,23 +574,23 @@ function FluxClient:WaitAncestorDataOnStore(playerUserId: number?, storeName: st
 	return FindTopLevelEntry(playerUserId, storeName, ancestorName) or warn("Ancestor not found!")
 end
 
-function FluxClient:FindChildOfAncestor(playerUserId: number?, storeName: string, ancestorName: string, childName: string): ReadOnlyEntry?
+function FluxClient:FindChildOfAncestor(playerUserId: number?, storeName: string, ancestorName: string, childName: string): ReadOnlyEntry? --reuses FindFirstChild on the ancestor so the child lookup only exists in one place
 	local ancestor = FluxClient:FindAncestorDataOnStore(playerUserId, storeName, ancestorName)
 
 	return ancestor and (ancestor:FindFirstChild(childName) or warn("Child not found!"))
 end
 
-function FluxClient:WaitChildOfAncestor(playerUserId: number?, storeName: string, ancestorName: string, childName: string): ReadOnlyEntry?
+function FluxClient:WaitChildOfAncestor(playerUserId: number?, storeName: string, ancestorName: string, childName: string): ReadOnlyEntry? --same case but yields
 	local ancestor = FluxClient:WaitAncestorDataOnStore(playerUserId, storeName, ancestorName)
 
 	return ancestor and (ancestor:WaitForChild(childName) or warn("Child not found!"))
 end
 
-function FluxClient:GetStore(storeName: string): StoreQuery
+function FluxClient:GetStore(storeName: string): StoreQuery --A chaining method that lets reuse, slightly longer version of the FindAncestorDataOnStore
 	local storeQuery = {}
 
 	function storeQuery:OfPlayer(player: Player | number | string): AncestorQuery?
-		local userId = ResolveUserId(player)
+		local userId = ResolveUserId(player) --this makes sure we have a valid user id depending on whatever argument was passed onto the function
 
 		if not userId then return warn("Invalid Player!") end
 
@@ -599,7 +603,7 @@ function FluxClient:GetStore(storeName: string): StoreQuery
 		return ancestorQuery
 	end
 
-	function storeQuery:OfPlayerAndYield(player: Player | number | string): AncestorQuery?
+	function storeQuery:OfPlayerAndYield(player: Player | number | string): AncestorQuery? -- waits for the store first, then reuses OfPlayer so the lookup logic only exists once
 		local userId = ResolveUserId(player)
 
 		if not userId then return warn("Invalid Player!") end
@@ -612,7 +616,7 @@ function FluxClient:GetStore(storeName: string): StoreQuery
 	return storeQuery
 end
 
-function FluxClient:LoadAndGetStore(playerUserId: number, storeName: string, retrievalType: RetrievalType?, eventRetrieval: {BaseEvents}?, attributes: {string}?): StoreLevels
+function FluxClient:LoadAndGetStore(playerUserId: number, storeName: string, retrievalType: RetrievalType?, eventRetrieval: {BaseEvents}?, attributes: {string}?): StoreLevels --A combination of two methods: Load and Wait
 	if not (loadedStores[playerUserId] and loadedStores[playerUserId][storeName]) then
 		FluxClient:LoadStore(playerUserId, storeName, retrievalType or "Blacklist", eventRetrieval or {}, attributes)
 	end
@@ -620,7 +624,7 @@ function FluxClient:LoadAndGetStore(playerUserId: number, storeName: string, ret
 	return WaitForStore(playerUserId, storeName)
 end
 
-function FluxClient:UnloadCharacter(targetPlayer: number, targetStore: string)
+function FluxClient:UnloadCharacter(targetPlayer: number, targetStore: string) --You tell the server that you no longer want to track a certain player
 	FluxClient.RemoteLoad:FireServer(targetPlayer, targetStore, nil, nil, nil, true)
 
 	if loadedStores[targetPlayer] then
@@ -631,7 +635,7 @@ function FluxClient:UnloadCharacter(targetPlayer: number, targetStore: string)
 end
 
 local function HandleTransmission(dataEntry: any, location: string, event: string, ...: any) --userId -> store
-	local sep = string.split(location, "^%")
+	local sep = string.split(location, "^%") --location contains all necessary string data (it is formatted by the server) we need to deduce where exactly an entry should be located
 
 	if not sep[4] then warn("invalid location: ", location) return end
 
@@ -646,7 +650,7 @@ local function HandleTransmission(dataEntry: any, location: string, event: strin
 		local newValue = ...
 
 		entry.Value = newValue
-		entry.AbsoluteValue = newValue
+		entry.AbsoluteValue = newValue -- the proxy reads this one, Value is set too so both names on the raw entry agree
 	elseif event == states.childAdded then
 		entry.childrenData[dataEntry.UID] = dataEntry.Name
 		store[entryLevel + 1] = store[entryLevel + 1] or {}
@@ -656,6 +660,11 @@ local function HandleTransmission(dataEntry: any, location: string, event: strin
 
 		if store[entryLevel + 1] then
 			store[entryLevel + 1][dataEntry.UID] = nil
+		end
+
+		-- the removed child's proxy is dropped too, otherwise it would sit in proxyData until the player leaves
+		if proxyData[userId] then
+			proxyData[userId][dataEntry.UID] = nil
 		end
 	elseif string.find(event, states.attributeChanged) then
 		local attribute = string.split(event, "_")[2]
@@ -673,11 +682,13 @@ local function HandleTransmission(dataEntry: any, location: string, event: strin
 end
 
 local function HandleLoad(storeData: StoreLevels?, targetPlayer: number, targetDataStore: string, removed: boolean?)
+	-- a snapshot for a player who already left is ignored, otherwise it would sit in loadedStores until the next sweep
 	if not players:GetPlayerByUserId(targetPlayer) then
 		warn("Failed to update tracking store!")
 		return
 	end
 
+	-- the server reuses this remote for unloading, so removed marks the call as a drop and not a new snapshot
 	if removed then
 		if loadedStores[targetPlayer] then
 			loadedStores[targetPlayer][targetDataStore] = nil
@@ -690,7 +701,10 @@ local function HandleLoad(storeData: StoreLevels?, targetPlayer: number, targetD
 	loadedStores[targetPlayer][targetDataStore] = storeData
 end
 
-function FluxClient.Init()
+function FluxClient.Init() --where we actually initialize the module
+	if runService:IsServer() then warn("Inits are disabled in the server, this is a client sided module!") return end
+
+	--the purpose of the initialize is 1.) to actually have these two remotes listen to whatever the server communicates 2.) Load the client itself 3.) Start a slower while loop that can guarantee a sync from time to time
 	FluxClient.RemoteTransmission.OnClientEvent:Connect(HandleTransmission)
 	FluxClient.RemoteLoad.OnClientEvent:Connect(HandleLoad)
 
