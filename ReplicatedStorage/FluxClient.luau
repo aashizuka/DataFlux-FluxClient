@@ -71,7 +71,6 @@ export type ReadOnlyEntry = BaseEntry & {
 local loadedStores = {}
 local proxyData = {}
 local storeFunctions = {}
-local entryFunctions = {}
 
 local CreateProxy
 
